@@ -9,6 +9,7 @@ from approval_state import (
     normalize_approval_statuses,
     repair_approval_statuses_in_file,
     validate_approval_batch,
+    validate_approval_states,
 )
 
 
@@ -25,9 +26,35 @@ def row(request_id, status, first_reviewer="", first_time="", submitted="2026-11
 
 
 class ApprovalStateTests(unittest.TestCase):
+    def test_explicit_drafts_keep_their_status_and_old_review_history(self):
+        for request_id in ("REGRESSION-20261130-01", "20261103-01", "20261106-01"):
+            for status in ("已存檔未提交", "已儲存", "草稿"):
+                with self.subTest(request_id=request_id, status=status):
+                    record = row(request_id, status, "Charles", "2026-11-30 10:59")
+                    record.update({"複審人": "Charles", "複審時間": "2026-11-30 11:00"})
+                    frame = pd.DataFrame([record])
+                    pd.testing.assert_frame_equal(normalize_approval_statuses(frame), frame)
+                    self.assertEqual(validate_approval_states(frame), [])
+
     def test_first_approval_is_normalized_to_second_review(self):
         frame = pd.DataFrame([row("A", "待簽核", "Andy", "2026-11-06 11:00")])
         self.assertEqual(normalize_approval_statuses(frame).loc[0, "狀態"], "待複審")
+
+    def test_historical_repair_cannot_skip_approval_for_a_new_submission(self):
+        for request_id in ("20261103-01", "20261106-01"):
+            frame = pd.DataFrame([row(request_id, "待簽核", submitted="2026-11-30 12:00")])
+            self.assertEqual(normalize_approval_statuses(frame).at[0, "狀態"], "待簽核")
+            # Real approval evidence still advances the newly submitted request.
+            frame.loc[0, ["初審人", "初審時間"]] = ["Charles", "2026-11-30 12:05"]
+            self.assertEqual(normalize_approval_statuses(frame).at[0, "狀態"], "待複審")
+
+    def test_sync_of_explicit_draft_does_not_apply_old_review_evidence(self):
+        record = row("DRAFT", "已存檔未提交", "Charles", "2026-11-30 10:59")
+        record.update({"複審人": "Charles", "複審時間": "2026-11-30 11:00"})
+        frame = pd.DataFrame([record])
+        merged = merge_database_snapshots(frame, frame)
+        self.assertEqual(merged.iloc[0]["狀態"], "已存檔未提交")
+        self.assertEqual(merged.iloc[0]["初審時間"], record["初審時間"])
 
     def test_terminal_states_are_not_rewritten(self):
         frame = pd.DataFrame([

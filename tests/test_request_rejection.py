@@ -9,6 +9,15 @@ import pandas as pd
 from test_request_save_reload import PageHarness, PAGES, PageRerun, PageStop
 
 
+def seed_stage(h, stage):
+    h.seed.loc[0, ["狀態", "初審人", "初審時間", "複審人", "複審時間"]] = (
+        ["待簽核", "", "", "", ""] if stage == "EXE"
+        else ["待複審", "Charles", "2026-01-15 10:00", "", ""]
+    )
+    h.seed.to_csv(h.path, index=False, encoding="utf-8-sig")
+    h.publish()
+
+
 def reject(h, mode="batch", sign_type="EXE", selected=None):
     selected = selected or ["20260115-07"]
     df = h.env["load_data"]()
@@ -65,6 +74,7 @@ class RejectionTests(unittest.TestCase):
             for mode in ("single", "batch"):
                 for sign_type, prefix in (("EXE", "初審"), ("CFO", "複審")):
                     with self.subTest(mode=mode, stage=sign_type):
+                        seed_stage(h, sign_type)
                         reject(h, mode=mode, sign_type=sign_type)
                         row = h.row()
                         self.assertEqual(row["狀態"], "已駁回")
@@ -78,6 +88,7 @@ class RejectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             h = PageHarness(PAGES[0], folder)
             for stage in ("EXE", "CFO"):
+                seed_stage(h, stage)
                 reject(h, mode="mobile", sign_type=stage)
                 self.assertEqual(h.row()["狀態"], "已駁回")
                 self.assertEqual(h.row()["駁回原因"], h.env["reason"])
@@ -94,6 +105,7 @@ class RejectionTests(unittest.TestCase):
     def test_multiple_selected_rejections(self):
         def scenario(h):
             h.seed.loc[:, "專案負責人"] = "Charles"
+            h.seed.loc[:, "狀態"] = "待簽核"
             h.seed.to_csv(h.path, index=False, encoding="utf-8-sig")
             h.publish()
             ids = h.seed["單號"].tolist()

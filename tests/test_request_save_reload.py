@@ -139,14 +139,14 @@ class PageHarness:
             "_sync_database_to_github", "_split_database_csv", "sync_to_github_core",
             "sync_all_data_to_github",
             "restore_data_from_github_once", "_save_local_and_cloud", "read_csv_robust",
-            "load_data", "_load_data_uncached", "save_data", "clean_amount", "safe_str", "get_taiwan_time", "approve_requests",
+            "load_data", "_load_data_uncached", "save_data", "clean_amount", "safe_str", "get_taiwan_time", "approve_requests", "reject_requests", "submit_request",
         }
         nodes = [n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(page), "exec"), self.env)
         try:
             from request_persistence import (
                 database_fingerprint, verify_database_snapshot, write_database_snapshot,
-                capture_database_baseline, database_changes, apply_database_changes, verify_database_changes,
+                capture_database_baseline, database_changes, apply_database_changes, verify_database_changes, guard_database_rows,
             )
             self.env.update(
                 database_fingerprint=database_fingerprint,
@@ -155,6 +155,7 @@ class PageHarness:
                 capture_database_baseline=capture_database_baseline,
                 database_changes=database_changes, apply_database_changes=apply_database_changes,
                 verify_database_changes=verify_database_changes,
+                guard_database_rows=guard_database_rows,
             )
         except ImportError:
             pass
