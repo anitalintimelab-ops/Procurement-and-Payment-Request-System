@@ -16,6 +16,7 @@ APPROVAL_STATUS_RANK = {
     "已駁回": 3,
     "已刪除": 4,
 }
+DRAFT_STATUSES = frozenset({"已存檔未提交", "已儲存", "草稿"})
 
 # One-time repair requested for the currently affected production/test requests.
 # Terminal decisions remain protected below and will not be overwritten.
@@ -35,7 +36,13 @@ def _workflow_status(row):
     # Final decisions are terminal and must never be rewritten.
     if status in {"已核准", "已完成", "已駁回", "已刪除"}:
         return "已核准" if status in {"已核准", "已完成"} else status
-    if request_id in REQUEST_STATUS_REPAIRS:
+    # Editing/resaving explicitly returns a request to a draft. Old reviewer
+    # fields are history, not evidence that this new submission was approved.
+    if status in DRAFT_STATUSES:
+        return status
+    # The 2026-11-06 repair only belongs to the original submission. Never
+    # reapply it after an explicit resubmission starts a new approval round.
+    if request_id in REQUEST_STATUS_REPAIRS and _text(row.get("提交時間")) < "2026-11-07":
         return REQUEST_STATUS_REPAIRS[request_id]
     # Explicit first-review evidence is stronger than a stale status label.
     if _text(row.get("初審人")) or _text(row.get("初審時間")):
@@ -64,7 +71,7 @@ def validate_approval_states(df):
         status = _text(row.get("狀態", ""))
         has_first_review = bool(_text(row.get("初審人")) or _text(row.get("初審時間")))
         has_final_review = bool(_text(row.get("複審人")) or _text(row.get("複審時間")))
-        if has_final_review and status not in {"已核准", "已駁回", "已刪除"}:
+        if has_final_review and status not in {"已核准", "已駁回", "已刪除"} | DRAFT_STATUSES:
             errors.append(f"{request_id}: final review evidence with status {status}")
         if status == "待複審" and has_final_review:
             errors.append(f"{request_id}:待複審 cannot have final review evidence")

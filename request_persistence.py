@@ -9,6 +9,8 @@ import threading
 # shared, reentrant lock here because saves call the synchronizer under the lock.
 DATABASE_IO_LOCK = threading.RLock()
 BASELINE_ATTR = "_request_database_baseline"
+DISPLAY_BASELINE_ATTR = "_request_database_display_baseline"
+GUARDS_ATTR = "_request_database_guarded_rows"
 
 
 def _field_digest(column, value):
@@ -24,12 +26,28 @@ def _field_digest(column, value):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def capture_database_baseline(frame):
-    """Keep small cell hashes so an old form cannot resave unrelated old states."""
+def _row_digests(frame):
     rows = {}
     for row in frame.fillna("").astype(str).to_dict("records"):
         rows[row["單號"]] = {col: _field_digest(col, value) for col, value in row.items()}
-    frame.attrs[BASELINE_ATTR] = rows
+    return rows
+
+
+def capture_database_baseline(frame, source=None):
+    """Track display edits separately from the exact cloud version they edit."""
+    displayed = _row_digests(frame)
+    frame.attrs[BASELINE_ATTR] = _row_digests(source) if source is not None else displayed
+    frame.attrs[DISPLAY_BASELINE_ATTR] = displayed
+    return frame
+
+
+def guard_database_rows(frame, request_ids):
+    """A review decision must not apply to a concurrently changed request."""
+    request_ids = tuple(request_ids)
+    baseline = frame.attrs.get(BASELINE_ATTR)
+    if baseline is None or any(key not in baseline for key in request_ids):
+        raise ValueError("缺少簽核原始版本，請重新整理後重試")
+    frame.attrs[GUARDS_ATTR] = {key: baseline[key] for key in request_ids}
     return frame
 
 
@@ -37,17 +55,21 @@ def database_changes(frame):
     baseline = frame.attrs.get(BASELINE_ATTR)
     if baseline is None:
         return None  # Compatibility for explicit imports/newly assembled snapshots.
+    displayed = frame.attrs.get(DISPLAY_BASELINE_ATTR, baseline)
     changes = {}
     for row in frame.fillna("").astype(str).to_dict("records"):
         key = row["單號"]
         before = baseline.get(key)
+        shown = displayed.get(key, {})
         fields = {
             col: {"before": before.get(col) if before else None, "value": value}
             for col, value in row.items() if col != "單號"
-            and (before is None or before.get(col) != _field_digest(col, value))
+            and (before is None or shown.get(col) != _field_digest(col, value))
         }
         if fields:
             changes[key] = {"new": before is None, "fields": fields}
+            if key in frame.attrs.get(GUARDS_ATTR, {}):
+                changes[key]["guards"] = frame.attrs[GUARDS_ATTR][key]
     return changes
 
 
@@ -56,6 +78,16 @@ def apply_database_changes(remote, changes):
     merged = remote.fillna("").astype(str).set_index("單號")
     if not merged.index.is_unique:
         raise ValueError("雲端資料含重複單號，已停止覆蓋")
+    # Validate the whole selected row before changing anything. This catches
+    # concurrent amount/owner/stage changes even if rejection only edits status.
+    for key, change in changes.items():
+        for column, expected in change.get("guards", {}).items():
+            if column == "單號":
+                continue  # The primary key is already the index.
+            if key not in merged.index or _field_digest(
+                column, merged.at[key, column] if column in merged.columns else ""
+            ) != expected:
+                raise ValueError(f"單號 {key} 的 {column} 已被其他操作更新，請重新整理後重試")
     for change in changes.values():
         for column in change["fields"]:
             if column not in merged.columns:

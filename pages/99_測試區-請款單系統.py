@@ -10,7 +10,7 @@ import io
 import tempfile
 from request_persistence import (
     DATABASE_IO_LOCK, database_fingerprint, verify_database_snapshot, write_database_snapshot,
-    capture_database_baseline, database_changes, verify_database_changes,
+    capture_database_baseline, database_changes, verify_database_changes, guard_database_rows,
 )
 from ai_assistant import render_ai_operations_assistant
 from request_database_sync import (
@@ -822,6 +822,7 @@ def _load_data_uncached():
         if "專案執行人" in df.columns: df = df.rename(columns={"專案執行人": "專案負責人"})
         for c in cols:
             if c not in df.columns: df[c] = ""
+        source = df[cols].copy()
         for c in ["總金額", "已請款金額", "尚未請款金額"]:
             df[c] = df[c].apply(clean_amount)
             
@@ -829,7 +830,7 @@ def _load_data_uncached():
         if "狀態" in df.columns:
             df = normalize_approval_statuses(df)
 
-        return capture_database_baseline(df[cols])
+        return capture_database_baseline(df[cols], source=source)
     except:
         return pd.DataFrame(columns=cols)
 
@@ -852,6 +853,76 @@ def save_data(df):
     except Exception as exc:
         st.error(f"⚠️ 測試區檔案寫入失敗，請重試：{exc}")
         st.stop()
+
+def submit_request(request_id):
+    """Start a new round only from the owner's latest draft/rejected request."""
+    if not is_active or not curr_name:
+        return False
+    with GITHUB_SYNC_LOCK:
+        restore_data_from_github_once(force=True)
+        fresh_db = load_data()
+        matches = fresh_db.index[fresh_db["單號"] == request_id]
+        if len(matches) != 1:
+            return False
+        idx = matches[0]
+        row = fresh_db.loc[idx]
+        is_own = (curr_name in safe_str(row.get("申請人"))
+                  or curr_name in safe_str(row.get("代申請人")) or curr_name == "Anita")
+        if not is_own or row["狀態"] not in {"已儲存", "草稿", "已駁回", "已存檔未提交"}:
+            return False
+        guard_database_rows(fresh_db, [request_id])
+        fresh_db.loc[idx, ["狀態", "提交時間"]] = ["待簽核", get_taiwan_time()]
+        fresh_db.loc[idx, ["初審人", "初審時間", "複審人", "複審時間"]] = ""
+        save_data(fresh_db)
+        errors = validate_approval_batch(load_data(), [request_id], "待簽核")
+        if errors:
+            st.error("提交回讀確認失敗，已停止發送提醒：" + "; ".join(errors[:5]))
+            st.stop()
+        sys_name = st.session_state.get('sys_choice', '請款單系統')
+        send_line_message(f"🔔【[測試區]待簽核提醒】\n系統：{sys_name}\n單號：{request_id}\n專案名稱：{row['專案名稱']}\n有一筆新的表單需要執行長 ({row['專案負責人']}) 進行簽核！")
+        return True
+
+
+def reject_requests(request_ids, sign_type, reason):
+    """Recheck cloud stage/owner and verify every committed rejection."""
+    if sign_type not in {"EXE", "CFO"}:
+        raise ValueError("不明的簽核階段")
+    reason = str(reason).strip()
+    if not reason:
+        st.error("請輸入駁回原因")
+        return 0
+    if not is_active or curr_name == "Anita":
+        return 0
+    with GITHUB_SYNC_LOCK:
+        restore_data_from_github_once(force=True)
+        fresh_db = load_data()
+        eligible = []
+        for request_id in dict.fromkeys(request_ids):
+            matches = fresh_db.index[fresh_db["單號"] == request_id]
+            if len(matches) != 1:
+                continue
+            row = fresh_db.loc[matches[0]]
+            allowed = (
+                row["專案負責人"] == curr_name and row["狀態"] in {"待簽核", "待初審"}
+                if sign_type == "EXE" else curr_name == CFO_NAME and row["狀態"] == "待複審"
+            )
+            if allowed:
+                eligible.append((request_id, matches[0]))
+        if not eligible:
+            return 0
+        guard_database_rows(fresh_db, [key for key, _ in eligible])
+        prefix = "初審" if sign_type == "EXE" else "複審"
+        for _, idx in eligible:
+            fresh_db.loc[idx, ["狀態", "駁回原因", f"{prefix}人", f"{prefix}時間"]] = [
+                "已駁回", reason, curr_name, get_taiwan_time(),
+            ]
+        save_data(fresh_db)
+        errors = validate_approval_batch(load_data(), [key for key, _ in eligible], "已駁回")
+        if errors:
+            st.error("駁回回讀確認失敗：" + "; ".join(errors[:5]))
+            st.stop()
+        return len(eligible)
+
 
 def approve_requests(request_ids, sign_type):
     """簽核只能前進一個階段；雲端確認成功後才發送對應通知。"""
@@ -1381,10 +1452,11 @@ if st.session_state.get('req_review_id'):
                 reason = st.text_input("請輸入駁回原因")
                 if st.button("確認駁回", key="btn_rej_conf"):
                     st.session_state.req_edit_id = None 
-                    fresh_db = load_data(); idx = fresh_db[fresh_db["單號"]==r["單號"]].index[0]
-                    field_prefix = "初審" if sign_type == "EXE" else "複審"
-                    fresh_db.loc[idx, ["狀態", "駁回原因", f"{field_prefix}人", f"{field_prefix}時間"]] = ["已駁回", reason, curr_name, get_taiwan_time()]
-                    save_data(fresh_db); st.success("已駁回！"); time.sleep(0.5)
+                    count = reject_requests([r["單號"]], sign_type, reason)
+                    if count:
+                        st.success("已駁回！")
+                    else:
+                        st.info("未駁回任何單據；請確認原因、最新狀態與簽核權限。")
                     st.session_state.req_review_id = None; st.rerun()
         else:
             c_btn3.button("❌ 駁回單據", disabled=True)
@@ -1466,17 +1538,12 @@ else:
                     reason = st.text_input("請統一輸入駁回原因", key=f"rej_batch_{sign_type}")
                     if st.button("確認批次駁回"):
                         st.session_state.req_edit_id = None 
-                        fresh_db = load_data()
-                        success_count = 0
-                        for sel_id in selected_ids:
-                            r_match = df_list[df_list["單號"] == sel_id].iloc[0]
-                            if (r_match["專案負責人"] == curr_name if sign_type == "EXE" else curr_name == CFO_NAME) and is_active and curr_name != "Anita":
-                                idx = fresh_db[fresh_db["單號"]==sel_id].index[0]
-                                field_prefix = "初審" if sign_type == "EXE" else "複審"
-                                fresh_db.loc[idx, ["狀態", "駁回原因", f"{field_prefix}人", f"{field_prefix}時間"]] = ["已駁回", reason, curr_name, get_taiwan_time()]
-                                success_count += 1
+                        success_count = reject_requests(selected_ids, sign_type, reason)
                         if success_count > 0:
-                            save_data(fresh_db); st.success(f"成功駁回 {success_count} 筆單據！"); time.sleep(1); st.rerun()
+                            st.success(f"成功駁回 {success_count} 筆單據！")
+                        else:
+                            st.info("未駁回任何單據；請確認原因、最新狀態與簽核權限。")
+                        st.rerun()
                         
             st.write("👉 **或選擇單號進入專屬簽核視窗：**")
             col_sel, col_btn_v, _ = st.columns([2.5, 2.5, 5])
@@ -1773,12 +1840,10 @@ else:
                     st.session_state.req_edit_id = None
                     st.session_state.req_uploader_key += 1
                     
-                    fdb = load_data(); fdb.loc[fdb["單號"]==r["單號"], ["狀態", "提交時間"]] = ["待簽核", get_taiwan_time()]; save_data(fdb)
-                    
-                    sys_name = st.session_state.get('sys_choice', '請款單系統')
-                    send_line_message(f"🔔【[測試區]待簽核提醒】\n系統：{sys_name}\n單號：{r['單號']}\n專案名稱：{r['專案名稱']}\n有一筆新的表單需要執行長 ({r['專案負責人']}) 進行簽核！")
-                    
-                    st.toast(f"🚀 單據 {r['單號']} 已成功提交！", icon="✅")
+                    if submit_request(r["單號"]):
+                        st.toast(f"🚀 單據 {r['單號']} 已成功提交！", icon="✅")
+                    else:
+                        st.info("單據狀態或權限已變更，未重新提交。")
                     st.rerun()
                     
                 if b2.button("預覽", key=f"v{i}"): 
