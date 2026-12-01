@@ -1,7 +1,7 @@
 {
   "format": "timelab-database-chunks-v1",
   "source": "database.csv",
-  "row_count": 15,
+  "row_count": 16,
   "columns": [
     "單號",
     "日期",
@@ -46,7 +46,7 @@
     },
     {
       "name": "database.csv.part-001.csv",
-      "rows": 11
+      "rows": 12
     }
   ],
   "purged_request_ids": [
