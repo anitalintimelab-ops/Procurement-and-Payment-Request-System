@@ -3,6 +3,43 @@ import base64
 import io
 import re
 
+from PIL import Image, ImageOps
+
+
+def tiff_pages_html(raw):
+    """Expand every TIFF frame in order, without changing the stored original.
+
+    Browsers cannot decode TIFF. Rasterize only the print copy to PNG at up to
+    A4/300dpi, retaining readable scans without embedding 600dpi RGB buffers.
+    Build the whole attachment first: a bad later frame must not vanish silently.
+    """
+    pages = []
+    with Image.open(io.BytesIO(raw)) as image:
+        if image.format != "TIFF":
+            raise ValueError("附件不是 TIFF")
+        count = image.n_frames
+        for index in range(count):
+            image.seek(index)
+            with ImageOps.exif_transpose(image) as frame:
+                frame.thumbnail((2480, 3508), Image.Resampling.LANCZOS)
+                if frame.mode in {"RGBA", "LA"} or "transparency" in frame.info:
+                    rgba = frame.convert("RGBA")
+                    rgb = Image.new("RGB", rgba.size, "white")
+                    rgb.paste(rgba, mask=rgba.getchannel("A"))
+                    rgba.close()
+                else:
+                    rgb = frame.convert("RGB")
+                with rgb, io.BytesIO() as output:
+                    rgb.save(output, format="PNG")
+                    encoded = base64.b64encode(output.getvalue()).decode("ascii")
+            pages.append(
+                '<section class="request-attachment">'
+                f'<p style="margin:0 0 2mm;font-size:11px">TIFF 附件：第 {index + 1} / {count} 頁</p>'
+                f'<img alt="TIFF 第 {index + 1} 頁" src="data:image/png;base64,{encoded}" '
+                'style="max-height:250mm"></section>'
+            )
+    return "".join(pages)
+
 
 def attachment_values(value):
     text = str(value or "").strip()
@@ -28,6 +65,9 @@ def attachments_html(row, read_excel):
                         raise ValueError("附件不是 Base64 格式")
                 value = re.sub(r"\s+", "", value)
                 raw = base64.b64decode(value + "=" * (-len(value) % 4), validate=True)
+                if raw.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")):
+                    result.append(tiff_pages_html(raw))
+                    continue
                 if raw.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0")):
                     content = read_excel(io.BytesIO(raw)).to_html(index=False, classes="xls-tbl")
                 else:
