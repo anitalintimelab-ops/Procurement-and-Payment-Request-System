@@ -8,6 +8,7 @@ import requests
 import json
 import io
 import tempfile
+from request_printing import attachments_html, print_component
 from request_persistence import (
     DATABASE_IO_LOCK, database_fingerprint, verify_database_snapshot, write_database_snapshot,
     capture_database_baseline, database_changes, verify_database_changes, guard_database_rows,
@@ -1219,40 +1220,7 @@ def render_inline_preview(r, prefix_key):
         st.markdown("---")
 
 def render_html_with_attachments(row):
-    h = render_html(row)
-    all_files = []
-    acc_img = safe_str(row.get("帳戶影像Base64"))
-    if acc_img: all_files.append(acc_img)
-    req_img = safe_str(row.get("影像Base64"))
-    if req_img:
-        chunks = req_img.split('|') if '|' in req_img else req_img.split(',') if ',' in req_img else [req_img]
-        for chunk in chunks:
-            c = chunk.strip()
-            if c.startswith('data:'): c = c.split('base64,')[-1]
-            if c: all_files.append(c)
-
-    if all_files:
-        h += '<div style="max-width:900px;margin:auto;padding-top:30px;page-break-before:always;">'
-        for idx, f_b64 in enumerate(all_files):
-            try:
-                pad = f_b64 + "=" * ((4 - len(f_b64) % 4) % 4)
-                raw = base64.b64decode(pad)
-                if raw.startswith(b'PK\x03\x04') or raw.startswith(b'\xd0\xcf\x11\xe0'):
-                    try:
-                        df_ex = pd.read_excel(io.BytesIO(raw))
-                        html_table = df_ex.to_html(index=False).replace('\n', '')
-                        css_rules = "<style>.xls-tbl { width: 100%; border-collapse: collapse; font-size: 11px; table-layout: fixed; } .xls-tbl th, .xls-tbl td { border: 1px solid #000; padding: 4px; word-wrap: break-word; overflow-wrap: break-word; white-space: normal; word-break: break-all; } .xls-tbl th { background-color: #f0f0f0; } .xls-tbl tr { page-break-inside: avoid !important; }</style>"
-                        html_table = html_table.replace('<table', f'{css_rules}<table class="xls-tbl"')
-                        h += f"{html_table}<br><br>"
-                    except Exception as e:
-                        h += f"<div style='color:red;'>⚠️ Excel轉換列印失敗。請確保您的 GitHub `requirements.txt` 中已加入 `openpyxl` 套件。</div><br>"
-                else:
-                    mime = "image/png" if raw.startswith(b'\x89PNG') else "image/jpeg"
-                    h += f'<img src="data:{mime};base64,{pad}" style="max-width:100%; margin-bottom:20px; border:none;"><br><br>'
-            except Exception:
-                pass
-        h += '</div>'
-    return h
+    return render_html(row) + attachments_html(row, pd.read_excel)
 
 def clean_for_js(h_str): return h_str.replace('\n', '').replace('\r', '').replace("'", "\\'")
 
@@ -1968,9 +1936,7 @@ else:
                         st.rerun()
 
                     if st.button("🖨️ 列印", key=f"mobile_track_print_{mobile_id}_{mobile_i}", use_container_width=True):
-                        html_str = clean_for_js(render_html_with_attachments(mobile_r))
-                        js_code = f"<script>var w=window.open('');w.document.write('{html_str}');w.document.close();setTimeout(function(){{w.print();w.close();}}, 1000);</script>"
-                        st.components.v1.html(js_code, height=0)
+                        st.components.v1.html(print_component(render_html_with_attachments(mobile_r)), height=90)
 
                     if st.button("✏️ 修改", key=f"mobile_track_edit_{mobile_id}_{mobile_i}", disabled=not mobile_can_edit, use_container_width=True):
                         st.session_state.req_edit_id = mobile_id
@@ -2051,9 +2017,7 @@ else:
                     st.rerun()
                 
                 if b3.button("列印", key=f"p{i}"): 
-                    html_str = clean_for_js(render_html_with_attachments(r))
-                    js_code = f"<script>var w=window.open('');w.document.write('{html_str}');w.document.close();setTimeout(function(){{w.print();w.close();}}, 1000);</script>"
-                    st.components.v1.html(js_code, height=0)
+                    st.components.v1.html(print_component(render_html_with_attachments(r)), height=90)
                     
                 if b4.button("修改", key=f"e{i}", disabled=not can_edit): 
                     st.session_state.req_edit_id = r["單號"]
@@ -2520,7 +2484,5 @@ else:
         r_df = r_df[r_df["單號"]==st.session_state.req_print_id]
         if not r_df.empty:
             r = r_df.iloc[0]
-            html_str = clean_for_js(render_html_with_attachments(r))
-            js_code = f"<script>var w=window.open('');w.document.write('{html_str}');w.document.close();setTimeout(function(){{w.print();w.close();}}, 1000);</script>"
-            st.components.v1.html(js_code, height=0)
+            st.components.v1.html(print_component(render_html_with_attachments(r)), height=90)
         st.session_state.req_print_id = None
